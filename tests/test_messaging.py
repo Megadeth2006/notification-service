@@ -52,7 +52,11 @@ def test_api_creates_one_outbox_event(
             events = (await session.scalars(select(OutboxEvent))).all()
             assert len(events) == 1
             assert events[0].notification_id == notification_id
-            assert events[0].payload == {"notification_id": notification_id, "channel": "sms"}
+            assert events[0].payload == {
+                "notification_id": notification_id,
+                "channel": "sms",
+                "attempt": 1,
+            }
             assert events[0].published_at is None
 
     asyncio.run(check())
