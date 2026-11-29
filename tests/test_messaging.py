@@ -19,7 +19,7 @@ from app.messaging.broker import Broker, Publisher, connect_broker
 from app.messaging.relay import publish_next
 from app.messaging.tasks import NotificationTask
 from app.notifications.statuses import NotificationStatus
-from app.worker import claim_notification, handle_message
+from app.worker.handler import claim_notification, handle_message
 
 HEADERS = {"X-API-Key": "shop-one", "Idempotency-Key": "order-123"}
 SMS = {"channel": "sms", "recipient": "+79990000000", "body": "Order"}

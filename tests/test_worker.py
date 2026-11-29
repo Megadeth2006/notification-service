@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.enums import Channel
-from app.worker import handle_message
+from app.worker.handler import handle_message
 
 
 @pytest.mark.parametrize(
@@ -41,8 +41,8 @@ def test_database_error_requeues_without_ack(
 ) -> None:
     message = AsyncMock(spec=AbstractIncomingMessage)
     message.body = b'{"notification_id":1,"channel":"sms"}'
-    monkeypatch.setattr("app.worker.claim_notification", AsyncMock(side_effect=error))
-    monkeypatch.setattr("app.worker.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr("app.worker.handler.claim_notification", AsyncMock(side_effect=error))
+    monkeypatch.setattr("app.worker.handler.asyncio.sleep", AsyncMock())
     asyncio.run(handle_message(message, Channel.SMS, async_sessionmaker()))
     message.nack.assert_awaited_once_with(requeue=True)
     message.ack.assert_not_awaited()
