@@ -19,7 +19,7 @@ from app.messaging.broker import Broker, Publisher, connect_broker
 from app.messaging.relay import publish_next
 from app.messaging.tasks import NotificationTask
 from app.notifications.statuses import NotificationStatus
-from app.worker import claim_notification, handle_message
+from app.worker.handler import claim_notification, handle_message
 
 HEADERS = {"X-API-Key": "shop-one", "Idempotency-Key": "order-123"}
 SMS = {"channel": "sms", "recipient": "+79990000000", "body": "Order"}
@@ -52,7 +52,11 @@ def test_api_creates_one_outbox_event(
             events = (await session.scalars(select(OutboxEvent))).all()
             assert len(events) == 1
             assert events[0].notification_id == notification_id
-            assert events[0].payload == {"notification_id": notification_id, "channel": "sms"}
+            assert events[0].payload == {
+                "notification_id": notification_id,
+                "channel": "sms",
+                "attempt": 1,
+            }
             assert events[0].published_at is None
 
     asyncio.run(check())
