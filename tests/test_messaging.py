@@ -52,7 +52,11 @@ def test_api_creates_one_outbox_event(
             events = (await session.scalars(select(OutboxEvent))).all()
             assert len(events) == 1
             assert events[0].notification_id == notification_id
-            assert events[0].payload == {"notification_id": notification_id, "channel": "sms"}
+            assert events[0].payload == {
+                "notification_id": notification_id,
+                "channel": "sms",
+                "attempt": 1,
+            }
             assert events[0].published_at is None
 
     asyncio.run(check())
@@ -87,7 +91,11 @@ def test_concurrent_claims_change_status_once(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     notification_id = client.post("/notifications", json=SMS, headers=HEADERS).json()["id"]
-    task = NotificationTask(notification_id=notification_id, channel=Channel.SMS)
+    task = NotificationTask(
+        notification_id=notification_id,
+        channel=Channel.SMS,
+        attempt=1,
+    )
 
     async def check() -> None:
         results = await asyncio.gather(*(claim_notification(sessions, task) for _ in range(6)))
@@ -132,6 +140,7 @@ def test_parallel_relays_skip_locked_events(
                 NotificationTask(
                     notification_id=second_id,
                     channel=Channel.SMS,
+                    attempt=1,
                 )
             )
         finally:
@@ -161,7 +170,7 @@ def test_duplicate_is_acked_without_changing_status(
     status: NotificationStatus,
 ) -> None:
     notification_id = client.post("/notifications", json=SMS, headers=HEADERS).json()["id"]
-    task = NotificationTask(notification_id=notification_id, channel=Channel.SMS)
+    task = NotificationTask(notification_id=notification_id, channel=Channel.SMS, attempt=1)
     message = AsyncMock(spec=AbstractIncomingMessage)
     message.body = task.model_dump_json().encode()
 
@@ -183,7 +192,7 @@ def test_ack_happens_after_commit(
     notification_id = client.post("/notifications", json=SMS, headers=HEADERS).json()["id"]
     message = AsyncMock(spec=AbstractIncomingMessage)
     message.body = (
-        NotificationTask(notification_id=notification_id, channel=Channel.SMS)
+        NotificationTask(notification_id=notification_id, channel=Channel.SMS, attempt=1)
         .model_dump_json()
         .encode()
     )
@@ -202,7 +211,7 @@ def test_all_channels_are_routed_to_their_queues(rabbitmq_url: str) -> None:
         async with isolated_broker(rabbitmq_url) as broker:
             for notification_id, channel in enumerate(Channel, start=1):
                 await broker.publisher.publish(
-                    NotificationTask(notification_id=notification_id, channel=channel)
+                    NotificationTask(notification_id=notification_id, channel=channel, attempt=1)
                 )
             for notification_id, channel in enumerate(Channel, start=1):
                 message = await broker.queues[channel].get(timeout=5)
@@ -210,7 +219,7 @@ def test_all_channels_are_routed_to_their_queues(rabbitmq_url: str) -> None:
                 assert message.delivery_mode == DeliveryMode.PERSISTENT
                 assert message.message_id == str(notification_id)
                 assert NotificationTask.model_validate_json(message.body) == NotificationTask(
-                    notification_id=notification_id, channel=channel
+                    notification_id=notification_id, channel=channel, attempt=1
                 )
                 await message.ack()
                 assert await broker.queues[channel].get(fail=False) is None

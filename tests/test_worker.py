@@ -15,12 +15,16 @@ from app.worker import handle_message
     "body",
     [
         b"not json",
-        b'{"notification_id":0,"channel":"sms"}',
-        b'{"notification_id":true,"channel":"sms"}',
-        b'{"notification_id":"1","channel":"sms"}',
-        b'{"notification_id":1,"channel":"fax"}',
-        b'{"notification_id":1,"channel":"email"}',
-        b'{"notification_id":1,"channel":"sms","extra":true}',
+        b'{"notification_id":0,"channel":"sms","attempt":1}',
+        b'{"notification_id":true,"channel":"sms","attempt":1}',
+        b'{"notification_id":"1","channel":"sms","attempt":1}',
+        b'{"notification_id":1,"channel":"fax","attempt":1}',
+        b'{"notification_id":1,"channel":"email","attempt":1}',
+        b'{"notification_id":1,"channel":"sms","attempt":1,"extra":true}',
+        b'{"notification_id":1,"channel":"sms"}',
+        b'{"notification_id":1,"channel":"sms","attempt":0}',
+        b'{"notification_id":1,"channel":"sms","attempt":true}',
+        b'{"notification_id":1,"channel":"sms","attempt":"1"}',
     ],
 )
 def test_invalid_task_is_rejected(body: bytes) -> None:
@@ -40,7 +44,7 @@ def test_database_error_requeues_without_ack(
     error: Exception,
 ) -> None:
     message = AsyncMock(spec=AbstractIncomingMessage)
-    message.body = b'{"notification_id":1,"channel":"sms"}'
+    message.body = b'{"notification_id":1,"channel":"sms","attempt":1}'
     monkeypatch.setattr("app.worker.claim_notification", AsyncMock(side_effect=error))
     monkeypatch.setattr("app.worker.asyncio.sleep", AsyncMock())
     asyncio.run(handle_message(message, Channel.SMS, async_sessionmaker()))
