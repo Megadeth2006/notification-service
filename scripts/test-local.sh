@@ -8,20 +8,24 @@ cd "$ROOT_DIR"
 
 # Test infrastructure
 POSTGRES_CONTAINER="notification-test-postgres"
-RABBITMQ_CONTAINER="notification-test-rabbitmq"
-
 POSTGRES_VOLUME="notification-test-postgres-data"
-RABBITMQ_VOLUME="notification-test-rabbitmq-data"
 
 POSTGRES_USER="notifications_test"
 POSTGRES_PASSWORD="notifications_test"
 POSTGRES_DB="notifications_test"
 
 POSTGRES_PORT="55432"
+
+RABBITMQ_USER="notifications_test"
+RABBITMQ_PASSWORD="notifications_test"
+
+RABBITMQ_CONTAINER="notification-test-rabbitmq"
+RABBITMQ_VOLUME="notification-test-rabbitmq-data"
+
 RABBITMQ_PORT="5673"
 
 TEST_DATABASE_URL="postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/${POSTGRES_DB}"
-TEST_RABBITMQ_URL="amqp://notifications_test:notifications_test@127.0.0.1:${RABBITMQ_PORT}/"
+TEST_RABBITMQ_URL="amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@127.0.0.1:${RABBITMQ_PORT}/"
 
 # Output
 info() {
@@ -44,6 +48,7 @@ Commands:
   all           Run lint, type checks and all tests (default)
   unit          Run unit tests without external services
   integration   Start test infrastructure and run all tests
+  pre-commit    Run all pre-commit hooks
   lint          Run Ruff and mypy
   format        Format code with Ruff
   down          Stop and remove test containers (preserve volumes)
@@ -156,8 +161,8 @@ start_rabbitmq() {
         docker run -d \
             --name "$RABBITMQ_CONTAINER" \
             --publish "127.0.0.1:${RABBITMQ_PORT}:5672" \
-            --env RABBITMQ_DEFAULT_USER=notifications_test \
-            --env RABBITMQ_DEFAULT_PASS=notifications_test \
+            --env RABBITMQ_DEFAULT_USER="$RABBITMQ_USER" \
+            --env RABBITMQ_DEFAULT_PASS="$RABBITMQ_PASSWORD" \
             --mount "type=volume,source=${RABBITMQ_VOLUME},target=/var/lib/rabbitmq" \
             --health-cmd "rabbitmq-diagnostics -q ping" \
             --health-interval 10s \
@@ -219,9 +224,19 @@ run_integration_tests() {
         uv run pytest "$@"
 }
 
+run_pre_commit() {
+    check_uv
+
+    info "Running pre-commit hooks..."
+    uv run pre-commit run --all-files
+
+    success "All pre-commit hooks passed"
+}
+
 run_all() {
     check_uv
 
+    run_pre_commit
     run_lint
     run_integration_tests "$@"
 
@@ -273,6 +288,9 @@ case "$COMMAND" in
         ;;
     integration)
         run_integration_tests "$@"
+        ;;
+    pre-commit)
+        run_pre_commit
         ;;
     lint)
         check_uv
