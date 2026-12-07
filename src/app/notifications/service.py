@@ -88,7 +88,11 @@ async def create_notification(
     notification = (await session.scalars(statement)).one_or_none()
     created = notification is not None
     if notification is not None:
-        task = NotificationTask(notification_id=notification.id, channel=notification.channel)
+        task = NotificationTask(
+            notification_id=notification.id,
+            channel=notification.channel,
+            attempt=1,
+        )
         session.add(
             OutboxEvent(
                 notification_id=notification.id,
