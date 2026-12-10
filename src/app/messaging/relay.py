@@ -32,11 +32,15 @@ async def publish_next(
             .limit(1)
             .with_for_update(skip_locked=True)
         )
+
         if event is None:
             return False
+
         task = NotificationTask.model_validate(event.payload)
+
         if task.notification_id != event.notification_id:
             raise ValueError(f"Outbox event {event.id} has a different notification ID")
+
         await session.execute(
             update(Notification)
             .where(
@@ -45,14 +49,17 @@ async def publish_next(
             )
             .values(status=NotificationStatus.QUEUED)
         )
+
         await publisher.publish(task)
         event.published_at = datetime.now(UTC)
+
     return True
 
 
 async def run() -> None:
     engine = get_engine()
     sessions = async_sessionmaker(engine, expire_on_commit=False)
+
     try:
         async with connect_broker(get_settings().rabbitmq_url) as broker:
             while True:

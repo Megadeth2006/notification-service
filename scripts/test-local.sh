@@ -161,6 +161,7 @@ start_rabbitmq() {
         docker run -d \
             --name "$RABBITMQ_CONTAINER" \
             --publish "127.0.0.1:${RABBITMQ_PORT}:5672" \
+            --publish "127.0.0.1:15672:15672" \
             --env RABBITMQ_DEFAULT_USER="$RABBITMQ_USER" \
             --env RABBITMQ_DEFAULT_PASS="$RABBITMQ_PASSWORD" \
             --mount "type=volume,source=${RABBITMQ_VOLUME},target=/var/lib/rabbitmq" \
