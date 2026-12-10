@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 
 from aio_pika import DeliveryMode, ExchangeType, Message, connect_robust
 from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractQueue
@@ -23,7 +24,14 @@ class Publisher:
     def __init__(self, exchange: AbstractExchange) -> None:
         self.exchange = exchange
 
-    async def publish(self, task: NotificationTask) -> None:
+    async def publish(self, task: NotificationTask, delay_seconds: int | None = None) -> None:
+        if delay_seconds is not None and delay_seconds < 1:
+            raise ValueError("delay_seconds must be positive")
+
+        routing_key = (
+            f"{task.channel.value}.retry" if delay_seconds is not None else task.channel.value
+        )
+
         await self.exchange.publish(
             Message(
                 body=task.model_dump_json().encode("utf-8"),
@@ -31,8 +39,11 @@ class Publisher:
                 content_encoding="utf-8",
                 delivery_mode=DeliveryMode.PERSISTENT,
                 message_id=str(task.notification_id),
+                expiration=(
+                    timedelta(seconds=delay_seconds) if delay_seconds is not None else None
+                ),
             ),
-            routing_key=task.channel.value,
+            routing_key=routing_key,
             mandatory=True,
             timeout=5,
         )
@@ -90,6 +101,8 @@ async def declare_topology(channel: AbstractChannel) -> Broker:
                 "x-dead-letter-routing-key": notification_channel.value,
             },
         )
+
+        await retry_queue.bind(exchange, routing_key=f"{notification_channel.value}.retry")
 
         retry_queues[notification_channel] = retry_queue
 
