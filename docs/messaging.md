@@ -4,12 +4,22 @@
 
 ## Топология RabbitMQ
 
-Объявляется автоматически при старте: один durable direct exchange `notifications` и три durable очереди `notifications.email`, `notifications.sms`, `notifications.push`. Routing key соответствует каналу.
+Объявляется автоматически при старте (`declare_topology`):
+
+- основной durable direct exchange `notifications`;
+- три основные durable очереди: `notifications.email`, `notifications.sms`, `notifications.push` (routing key = имя канала);
+- три retry durable очереди: `notifications.email.retry`, `notifications.sms.retry`, `notifications.push.retry` (routing key = `<channel>.retry`);
+- dead-letter exchange `notifications.dlx` (durable direct) и очередь `notifications.dlq` (routing key = `dead`).
+
+Механизм отложенных повторов и DLQ:
+
+- retry-очереди настроены с `x-dead-letter-exchange: notifications` и `x-dead-letter-routing-key: <channel>`. При публикации в retry-очередь задаётся per-message `expiration` (`delay_seconds`), после истечения которого RabbitMQ возвращает сообщение в основную очередь;
+- основные очереди настроены с `x-dead-letter-exchange: notifications.dlx` и `x-dead-letter-routing-key: dead`. Отклонённые без возврата сообщения (`reject(requeue=False)`) попадают в `notifications.dlq`.
 
 Формат задания:
 
 ```json
-{"notification_id": 123, "channel": "sms"}
+{"notification_id": 123, "channel": "sms", "attempt": 1}
 ```
 
 ## Relay (публикация outbox)
@@ -23,6 +33,11 @@
 
 Можно запускать несколько relay одновременно: заблокированные события пропускаются.
 
+## Политика повторов (ExponentialBackoffRetryPolicy)
+### Вызывается при неудачной попытке доставки (RetryPolicy.decide(result, attempt_number)):
+- при PERMANENT_ERROR или достижении max_attempts (по умолчанию 5) возвращает should_retry=False (задача уходит в DLQ);
+- при TEMPORARY_ERROR и наличии оставшихся попыток считает экспоненциальную задержку min(base_delay * 2^(attempt - 1), max_delay) (по умолчанию base=5 сек, max=60 сек);
+- если провайдер вернул retry_after_seconds, итоговая задержка выбирается как max(delay, retry_after_seconds).
 ## Воркер
 
 Получает по одному сообщению, без автоматического ack.
@@ -50,5 +65,4 @@
 ## Гарантии и ограничения
 
 - Потеря подтверждения или сбой до коммита допускают дубли сообщений. Защита от них находится в БД. Гарантии exactly-once для внешней доставки нет.
-- Сейчас воркер завершает обработку на статусе `sending` и доставку не выполняет.
-- Не реализованы: DLQ, отложенные бизнес-retry, провайдеры, восстановление незавершённой отправки.
+- Топология retry/DLQ, ExponentialBackoffRetryPolicy, контракты и эмуляторы провайдеров уже реализованы.
