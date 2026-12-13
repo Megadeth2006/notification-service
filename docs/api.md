@@ -1,8 +1,31 @@
-# API уведомлений
+# API сервиса уведомлений
 
 Источник истины для схем запросов и ответов: код (Pydantic-схемы) и интерактивная документация на `/docs`. Этот файл описывает поведение и правила.
 
-## Эндпоинты
+# Эндпоинты
+
+## Магазины и баланс
+
+### `POST /shops`
+
+Регистрирует новый магазин (`201 Created`). Открытый эндпоинт, заголовок `X-API-Key` не требуется.
+
+- Принимает `name` (1–255 символов, пробелы по краям обрезаются, `U+0000` запрещён).
+- Генерирует ключ с префиксом `ntf_`. В БД хранится только SHA-256 хэш (`shops.api_key_hash`), сырой ключ возвращается **один раз** при создании.
+
+### `GET /shops/me`
+
+Возвращает `id`, `name`, доступный `balance` и зарезервированный `reserved_balance` текущего магазина (`X-API-Key`).
+
+### `POST /shops/balance`
+
+Пополняет баланс текущего магазина (`X-API-Key`, `200 OK`).
+
+- Принимает `amount` (`Decimal`, строго `> 0`, не более 2 знаков после запятой).
+- Атомарно увеличивает `shops.balance` и создаёт запись типа `deposit` в `transactions` в одной транзакции PostgreSQL.
+- Возвращает обновлённые данные магазина (`id`, `name`, `balance`, `reserved_balance`).
+
+## Уведомления
 
 `POST /notifications` принимает сообщение, сохраняет уведомление и outbox-задание одной транзакцией PostgreSQL и возвращает `202 Accepted`, ID и статус `created`.
 
@@ -12,7 +35,7 @@
 
 ## Аутентификация
 
-Оба метода требуют заголовок `X-API-Key` активного магазина. Ключ сверяется по SHA-256 с `shops.api_key_hash`.
+Эндпоинты `/shops/me`, `/shops/balance`, `/notifications` и `/notifications/{id}` требуют заголовок `X-API-Key` активного магазина. Ключ сверяется по SHA-256 с `shops.api_key_hash`.
 
 - неверный ключ: `401`;
 - чужое или отсутствующее уведомление: `404`.
@@ -25,15 +48,26 @@
 - повтор с тем же ключом и другим сообщением: `409`;
 - ключи независимы для разных магазинов.
 
-## Пример
+## Примеры
 
 ```bash
+# 1. Регистрация магазина
+curl -s -X POST http://localhost:8000/shops \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"My Shop"}'
+
+# 2. Пополнение баланса
+curl -s -X POST http://localhost:8000/shops/balance \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: YOUR_SHOP_KEY' \
+  -d '{"amount":"150.50"}'
+
+# 3. Отправка уведомления
 curl -i http://localhost:8000/notifications \
   -H 'Content-Type: application/json' \
-  -H 'X-API-Key: YOUR_STORE_KEY' \
+  -H 'X-API-Key: YOUR_SHOP_KEY' \
   -H 'Idempotency-Key: order-123-sms' \
   -d '{"channel":"sms","recipient":"+79990000000","body":"Заказ принят"}'
-```
 
 ## Каналы и поля
 
