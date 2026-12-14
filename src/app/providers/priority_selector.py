@@ -130,3 +130,8 @@ class PriorityProviderSelector(ProviderSelector):
         entry = self._entries.get(provider_id)
         if entry is not None and entry.circuit_breaker is not None:
             await entry.circuit_breaker.record_failure()
+
+    async def release_probe(self, provider_id: int) -> None:
+        entry = self._entries.get(provider_id)
+        if entry is not None and entry.circuit_breaker is not None:
+            await entry.circuit_breaker.release_probe()
