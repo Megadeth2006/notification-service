@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import Channel
 from app.db.models.notification import Notification
 from app.db.models.outbox_event import OutboxEvent
+from app.messaging.schemas import OutboxPayload
 from app.messaging.tasks import NotificationTask
 from app.notifications.schemas import (
     EmailMessage,
@@ -93,10 +94,11 @@ async def create_notification(
             channel=notification.channel,
             attempt=1,
         )
+        event_payload = OutboxPayload(task=task)
         session.add(
             OutboxEvent(
                 notification_id=notification.id,
-                payload=task.model_dump(mode="json"),
+                payload=event_payload.model_dump(mode="json"),
             )
         )
     if notification is None:
