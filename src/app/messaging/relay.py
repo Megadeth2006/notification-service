@@ -14,7 +14,7 @@ from app.db.models.notification import Notification
 from app.db.models.outbox_event import OutboxEvent
 from app.db.session import get_engine
 from app.messaging.broker import Publisher, connect_broker
-from app.messaging.tasks import NotificationTask
+from app.messaging.schemas import OutboxPayload
 from app.notifications.statuses import NotificationStatus
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,8 @@ async def publish_next(
         if event is None:
             return False
 
-        task = NotificationTask.model_validate(event.payload)
+        payload = OutboxPayload.model_validate(event.payload)
+        task = payload.task
 
         if task.notification_id != event.notification_id:
             raise ValueError(f"Outbox event {event.id} has a different notification ID")
@@ -45,12 +46,20 @@ async def publish_next(
             update(Notification)
             .where(
                 Notification.id == task.notification_id,
-                Notification.status == NotificationStatus.CREATED,
+                Notification.status.in_(
+                    [
+                        NotificationStatus.CREATED,
+                        NotificationStatus.RETRYING,
+                    ]
+                ),
             )
             .values(status=NotificationStatus.QUEUED)
         )
 
-        await publisher.publish(task)
+        await publisher.publish(
+            task,
+            delay_seconds=payload.delay_seconds,
+        )
         event.published_at = datetime.now(UTC)
 
     return True

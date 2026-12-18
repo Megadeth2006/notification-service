@@ -15,14 +15,89 @@ from sqlalchemy.orm import Session
 from app.core.enums import Channel
 from app.db.models.notification import Notification
 from app.db.models.outbox_event import OutboxEvent
+from app.db.models.provider import Provider as DBProvider
+from app.delivery.retry import RetryPolicy
+from app.delivery.schemas import RetryDecision
 from app.messaging.broker import Broker, Publisher, connect_broker
 from app.messaging.relay import publish_next
 from app.messaging.tasks import NotificationTask
 from app.notifications.statuses import NotificationStatus
-from app.worker.handler import claim_notification, handle_message
+from app.providers.mock import (
+    MockProvider,
+    MockProviderConfig,
+    MockSmsProvider,
+    create_default_providers,
+)
+from app.providers.priority_selector import PriorityProviderSelector
+from app.providers.schemas import ProviderResult
+from app.worker.handler import NotificationProcessor
+from app.worker.repository import NotificationRepository
 
 HEADERS = {"X-API-Key": "shop-one", "Idempotency-Key": "order-123"}
 SMS = {"channel": "sms", "recipient": "+79990000000", "body": "Order"}
+
+
+class NoRetryPolicy(RetryPolicy):
+    def decide(
+        self,
+        result: ProviderResult,
+        attempt_number: int,
+    ) -> RetryDecision:
+        return RetryDecision(should_retry=False)
+
+
+def create_processor(
+    channel: Channel,
+    sessions: async_sessionmaker[AsyncSession],
+) -> NotificationProcessor:
+    return NotificationProcessor(
+        channel=channel,
+        repository=NotificationRepository(sessions),
+        selector=PriorityProviderSelector.from_mock_providers(create_default_providers()),
+        retry_policy=NoRetryPolicy(),
+    )
+
+
+async def create_deterministic_processor(
+    channel: Channel,
+    sessions: async_sessionmaker[AsyncSession],
+) -> NotificationProcessor:
+    provider_configs = {
+        Channel.EMAIL: (1, "email-sendgrid"),
+        Channel.SMS: (3, "sms-twilio"),
+        Channel.PUSH: (5, "push-fcm"),
+    }
+    provider_id, provider_name = provider_configs[channel]
+
+    async with sessions.begin() as session:
+        session.add(
+            DBProvider(
+                id=provider_id,
+                name=provider_name,
+                channel=channel,
+                priority=1,
+                is_active=True,
+            )
+        )
+
+    provider = MockProvider(
+        config=MockProviderConfig(
+            provider_id=provider_id,
+            name=provider_name,
+            channel=channel,
+            priority=1,
+            delay_seconds=0,
+            temporary_error_rate=0,
+            permanent_error_rate=0,
+        )
+    )
+
+    return NotificationProcessor(
+        channel=channel,
+        repository=NotificationRepository(sessions),
+        selector=PriorityProviderSelector.from_mock_providers([provider]),
+        retry_policy=NoRetryPolicy(),
+    )
 
 
 @asynccontextmanager
@@ -53,9 +128,12 @@ def test_api_creates_one_outbox_event(
             assert len(events) == 1
             assert events[0].notification_id == notification_id
             assert events[0].payload == {
-                "notification_id": notification_id,
-                "channel": "sms",
-                "attempt": 1,
+                "task": {
+                    "notification_id": notification_id,
+                    "channel": "sms",
+                    "attempt": 1,
+                },
+                "delay_seconds": None,
             }
             assert events[0].published_at is None
 
@@ -98,8 +176,12 @@ def test_concurrent_claims_change_status_once(
     )
 
     async def check() -> None:
-        results = await asyncio.gather(*(claim_notification(sessions, task) for _ in range(6)))
-        assert sum(results) == 1
+        repository = NotificationRepository(sessions)
+
+        results = await asyncio.gather(*(repository.claim(task) for _ in range(6)))
+
+        assert sum(result is not None for result in results) == 1
+
         async with sessions() as session:
             assert await session.scalar(select(Notification.status)) == NotificationStatus.SENDING
 
@@ -124,8 +206,12 @@ def test_parallel_relays_skip_locked_events(
         locked = asyncio.Event()
         release = asyncio.Event()
 
-        async def block_first(task: NotificationTask) -> None:
+        async def block_first(
+            task: NotificationTask,
+            delay_seconds: int | None = None,
+        ) -> None:
             assert task.notification_id == first_id
+            assert delay_seconds is None
             locked.set()
             await release.wait()
 
@@ -141,7 +227,8 @@ def test_parallel_relays_skip_locked_events(
                     notification_id=second_id,
                     channel=Channel.SMS,
                     attempt=1,
-                )
+                ),
+                delay_seconds=None,
             )
         finally:
             release.set()
@@ -162,24 +249,45 @@ def test_parallel_relays_skip_locked_events(
 
 
 @pytest.mark.parametrize(
-    "status", [NotificationStatus.SENDING, NotificationStatus.DELIVERED, NotificationStatus.FAILED]
+    "status",
+    [
+        NotificationStatus.SENDING,
+        NotificationStatus.DELIVERED,
+        NotificationStatus.FAILED,
+    ],
 )
 def test_duplicate_is_acked_without_changing_status(
     client: TestClient,
     sessions: async_sessionmaker[AsyncSession],
     status: NotificationStatus,
 ) -> None:
-    notification_id = client.post("/notifications", json=SMS, headers=HEADERS).json()["id"]
-    task = NotificationTask(notification_id=notification_id, channel=Channel.SMS, attempt=1)
+    notification_id = client.post(
+        "/notifications",
+        json=SMS,
+        headers=HEADERS,
+    ).json()["id"]
+
+    task = NotificationTask(
+        notification_id=notification_id,
+        channel=Channel.SMS,
+        attempt=1,
+    )
+
     message = AsyncMock(spec=AbstractIncomingMessage)
     message.body = task.model_dump_json().encode()
+    message.redelivered = False
+
+    processor = create_processor(Channel.SMS, sessions)
 
     async def check() -> None:
         async with sessions.begin() as session:
             await session.execute(update(Notification).values(status=status))
-        await handle_message(message, Channel.SMS, sessions)
+
+        await processor.handle(message)
+
         async with sessions() as session:
             assert await session.scalar(select(Notification.status)) == status
+
         message.ack.assert_awaited_once_with()
         message.nack.assert_not_awaited()
 
@@ -187,22 +295,65 @@ def test_duplicate_is_acked_without_changing_status(
 
 
 def test_ack_happens_after_commit(
-    client: TestClient, sessions: async_sessionmaker[AsyncSession]
+    client: TestClient,
+    sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    notification_id = client.post("/notifications", json=SMS, headers=HEADERS).json()["id"]
+    notification_id = client.post(
+        "/notifications",
+        json=SMS,
+        headers=HEADERS,
+    ).json()["id"]
+
     message = AsyncMock(spec=AbstractIncomingMessage)
     message.body = (
-        NotificationTask(notification_id=notification_id, channel=Channel.SMS, attempt=1)
+        NotificationTask(
+            notification_id=notification_id,
+            channel=Channel.SMS,
+            attempt=1,
+        )
         .model_dump_json()
         .encode()
+    )
+    message.redelivered = False
+
+    async def setup_provider() -> None:
+        async with sessions.begin() as session:
+            session.add(
+                DBProvider(
+                    id=3,
+                    name="sms-twilio",
+                    channel=Channel.SMS,
+                    priority=1,
+                    is_active=True,
+                )
+            )
+
+    asyncio.run(setup_provider())
+
+    provider = MockSmsProvider(
+        provider_id=3,
+        name="sms-twilio",
+        priority=1,
+        temporary_error_rate=0,
+        permanent_error_rate=0,
+    )
+
+    processor = NotificationProcessor(
+        channel=Channel.SMS,
+        repository=NotificationRepository(sessions),
+        selector=PriorityProviderSelector.from_mock_providers([provider]),
+        retry_policy=NoRetryPolicy(),
     )
 
     async def check_commit() -> None:
         async with sessions() as session:
-            assert await session.scalar(select(Notification.status)) == NotificationStatus.SENDING
+            status = await session.scalar(select(Notification.status))
+            assert status == NotificationStatus.DELIVERED
 
     message.ack.side_effect = check_commit
-    asyncio.run(handle_message(message, Channel.SMS, sessions))
+
+    asyncio.run(processor.handle(message))
+
     message.ack.assert_awaited_once_with()
 
 
@@ -257,11 +408,14 @@ def test_api_relay_worker_flow(
                 assert await session.scalar(select(OutboxEvent.published_at)) is not None
             message = await broker.queues[channel].get(timeout=5)
             assert message is not None
-            await handle_message(message, channel, sessions)
+
+            processor = await create_deterministic_processor(channel, sessions)
+            await processor.handle(message)
+
             assert not await publish_next(sessions, broker.publisher)
 
     asyncio.run(check())
-    assert client.get(response.headers["Location"], headers=HEADERS).json()["status"] == "sending"
+    assert client.get(response.headers["Location"], headers=HEADERS).json()["status"] == "delivered"
 
 
 def test_unroutable_publish_keeps_outbox_pending(
@@ -301,8 +455,11 @@ def test_publish_before_commit_failure_is_safe_to_repeat(
     async def check() -> None:
         async with isolated_broker(rabbitmq_url) as broker:
 
-            async def publish_then_fail(task: NotificationTask) -> None:
-                await broker.publisher.publish(task)
+            async def publish_then_fail(
+                task: NotificationTask,
+                delay_seconds: int | None = None,
+            ) -> None:
+                await broker.publisher.publish(task, delay_seconds=delay_seconds)
                 raise TimeoutError("Confirmation lost")
 
             publisher = AsyncMock(spec=Publisher)
@@ -314,16 +471,23 @@ def test_publish_before_commit_failure_is_safe_to_repeat(
             queue = broker.queues[Channel.SMS]
             first = await queue.get(timeout=5)
             assert first is not None
-            await handle_message(first, Channel.SMS, sessions)
+
+            processor = await create_deterministic_processor(Channel.SMS, sessions)
+
+            await processor.handle(first)
+
             async with sessions() as session:
                 updated_at = await session.scalar(select(Notification.updated_at))
             assert await publish_next(sessions, broker.publisher)
             second = await queue.get(timeout=5)
             assert second is not None
-            await handle_message(second, Channel.SMS, sessions)
+
+            await processor.handle(second)
+
             async with sessions() as session:
                 assert (
-                    await session.scalar(select(Notification.status)) == NotificationStatus.SENDING
+                    await session.scalar(select(Notification.status))
+                    == NotificationStatus.DELIVERED
                 )
                 assert await session.scalar(select(Notification.updated_at)) == updated_at
                 assert await session.scalar(select(OutboxEvent.published_at)) is not None
